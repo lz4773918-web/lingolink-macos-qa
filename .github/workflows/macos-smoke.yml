@@ -54,7 +54,7 @@ jobs:
                 const result = await new Promise((resolve, reject) => {
                   const timer = setTimeout(() => reject(new Error('Renderer timed out')), 2500);
                   socket.onopen = () => socket.send(JSON.stringify({id:1, method:'Runtime.evaluate', params:{
-                    expression:'({visible:document.visibilityState === "visible",ready:!!document.querySelector("#app-container") && !document.querySelector(".app-loading-screen"),text:document.body.innerText.slice(0,400)})',
+                    expression:'({visible:document.visibilityState === "visible",ready:!!document.querySelector("#app-container") && !document.querySelector(".app-loading-screen"),text:document.body.innerText.slice(0,5000)})',
                     returnByValue:true}}));
                   socket.onerror = () => {clearTimeout(timer); reject(new Error('Renderer connection failed'));};
                   socket.onmessage = event => {
@@ -62,8 +62,23 @@ jobs:
                     if (value.id === 1) {clearTimeout(timer); resolve(value.result?.result?.value);}
                   };
                 });
-                if (!result?.visible || !result.ready || !result.text.trim()) throw new Error('Main window not rendered yet');
+                const sections = ['工作台概览','翻译服务','语音服务','VPN 网络','本月使用趋势'];
+                if (!result?.visible || !result.ready || !sections.every(text => result.text.includes(text))) {
+                  throw new Error('LingoLink dashboard sections not rendered yet');
+                }
                 writeFileSync('diagnostics/window.json', JSON.stringify(result, null, 2));
+                const png = await new Promise((resolve, reject) => {
+                  const timer = setTimeout(() => reject(new Error('Screenshot timed out')), 5000);
+                  socket.onmessage = event => {
+                    const message = JSON.parse(event.data);
+                    if (message.id !== 2) return;
+                    clearTimeout(timer);
+                    if (message.result?.data) resolve(message.result.data);
+                    else reject(new Error('Screenshot capture failed'));
+                  };
+                  socket.send(JSON.stringify({id:2,method:'Page.captureScreenshot',params:{format:'png'}}));
+                });
+                writeFileSync('diagnostics/dashboard.png', Buffer.from(png,'base64'));
                 console.log('LingoLink main window rendered on Apple Silicon');
                 process.exit(0);
               } finally { socket.close(); }
@@ -74,7 +89,7 @@ jobs:
           JS
       - name: Save launch diagnostics
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: lingolink-macos-startup-diagnostics
           path: diagnostics/
