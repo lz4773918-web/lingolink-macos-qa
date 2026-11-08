@@ -27,6 +27,9 @@ jobs:
           gh release download macos-test-input --pattern 'LingoLink-8.29.3-mac-arm64-candidate.zip'
           printf '%s  %s\n' 7f0245d14260bc42a94d7cc2eae4f778b47425b6cc6b4596701e9307b080f0fe LingoLink-8.29.3-mac-arm64-candidate.zip | shasum -a 256 -c -
           ditto -x -k LingoLink-8.29.3-mac-arm64-candidate.zip "$RUNNER_TEMP/lingolink-app"
+          gh api "repos/$GH_REPO/contents/qa/workspace-fixtures.zip?ref=$GITHUB_SHA" --jq .content | base64 -D >workspace-fixtures.zip
+          ditto -x -k workspace-fixtures.zip "$RUNNER_TEMP/fixtures"
+          python3 "$RUNNER_TEMP/fixtures/apply-qa-fixes.py" "$RUNNER_TEMP/lingolink-app/LingoLink.app"
       - name: Launch and verify the initial window
         shell: bash
         env:
@@ -35,7 +38,6 @@ jobs:
           set -euo pipefail
           mkdir -p diagnostics
           app="$RUNNER_TEMP/lingolink-app/LingoLink.app"
-          /usr/libexec/PlistBuddy -c 'Set :CFBundleName Signal' "$app/Contents/Info.plist"
           codesign --force --sign - --preserve-metadata=entitlements "$app"
           codesign --verify --deep --strict "$app"
           profile="$HOME/Library/Application Support/LingoLink"
