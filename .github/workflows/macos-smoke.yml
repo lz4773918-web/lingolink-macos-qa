@@ -1,0 +1,77 @@
+name: LingoLink macOS startup
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  startup:
+    if: github.event.repository.private
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - name: Download and verify the private candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          gh release download macos-test-input --pattern 'LingoLink-8.29.3-mac-arm64-candidate.zip'
+          printf '%s  %s\n' 7f0245d14260bc42a94d7cc2eae4f778b47425b6cc6b4596701e9307b080f0fe LingoLink-8.29.3-mac-arm64-candidate.zip | shasum -a 256 -c -
+          ditto -x -k LingoLink-8.29.3-mac-arm64-candidate.zip "$RUNNER_TEMP/lingolink-app"
+      - name: Launch and verify the initial window
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p diagnostics
+          app="$RUNNER_TEMP/lingolink-app/LingoLink.app"
+          codesign --force --sign - --preserve-metadata=entitlements "$app"
+          codesign --verify --deep --strict "$app"
+          "$app/Contents/MacOS/Signal" --remote-debugging-address=127.0.0.1 --remote-debugging-port=9329 >diagnostics/launch.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          node --input-type=module <<'JS'
+          import { writeFileSync } from 'node:fs';
+          import { setTimeout as delay } from 'node:timers/promises';
+          const end = Date.now() + 60_000;
+          let error;
+          while (Date.now() < end) {
+            try {
+              const response = await fetch('http://127.0.0.1:9329/json/list', {signal: AbortSignal.timeout(1500)});
+              const targets = await response.json();
+              const page = targets.find(target => target.type === 'page' && /\/background\.html(?:[?#]|$)/.test(target.url));
+              if (!page) throw new Error('Main window target not available');
+              const socket = new WebSocket(page.webSocketDebuggerUrl);
+              try {
+                const result = await new Promise((resolve, reject) => {
+                  const timer = setTimeout(() => reject(new Error('Renderer timed out')), 2500);
+                  socket.onopen = () => socket.send(JSON.stringify({id:1, method:'Runtime.evaluate', params:{
+                    expression:'({visible:document.visibilityState === "visible",ready:!!document.querySelector("#app-container") && !document.querySelector(".app-loading-screen"),text:document.body.innerText.slice(0,400)})',
+                    returnByValue:true}}));
+                  socket.onerror = () => {clearTimeout(timer); reject(new Error('Renderer connection failed'));};
+                  socket.onmessage = event => {
+                    const value = JSON.parse(event.data);
+                    if (value.id === 1) {clearTimeout(timer); resolve(value.result?.result?.value);}
+                  };
+                });
+                if (!result?.visible || !result.ready || !result.text.trim()) throw new Error('Main window not rendered yet');
+                writeFileSync('diagnostics/window.json', JSON.stringify(result, null, 2));
+                console.log('LingoLink main window rendered on Apple Silicon');
+                process.exit(0);
+              } finally { socket.close(); }
+            } catch (failure) { error = failure; }
+            await delay(1000);
+          }
+          throw error ?? new Error('LingoLink main window did not render');
+          JS
+      - name: Save launch diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lingolink-macos-startup-diagnostics
+          path: diagnostics/
+          retention-days: 7
