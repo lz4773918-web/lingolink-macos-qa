@@ -25,7 +25,7 @@ jobs:
           printf '%s  %s\n' 7f0245d14260bc42a94d7cc2eae4f778b47425b6cc6b4596701e9307b080f0fe LingoLink-8.29.3-mac-arm64-candidate.zip | shasum -a 256 -c -
           cd "$RUNNER_TEMP/fixtures"
           python3 extract.py "$GITHUB_WORKSPACE/LingoLink-8.29.3-mac-arm64-candidate.zip"
-          cp fixes/*.js app-source/app/
+          cp fixes/* app-source/app/
       - name: Run conversation, translation and voice fixtures
         run: |
           set -euo pipefail
