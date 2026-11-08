@@ -11,6 +11,10 @@ jobs:
     if: github.event.repository.private
     runs-on: macos-15
     timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        theme: [light, dark]
     steps:
       - name: Download and verify the private candidate
         env:
@@ -25,6 +29,8 @@ jobs:
           ditto -x -k LingoLink-8.29.3-mac-arm64-candidate.zip "$RUNNER_TEMP/lingolink-app"
       - name: Launch and verify the initial window
         shell: bash
+        env:
+          LINGOLINK_SMOKE_THEME: ${{ matrix.theme }}
         run: |
           set -euo pipefail
           mkdir -p diagnostics
@@ -32,12 +38,16 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Set :CFBundleName Signal' "$app/Contents/Info.plist"
           codesign --force --sign - --preserve-metadata=entitlements "$app"
           codesign --verify --deep --strict "$app"
+          profile="$HOME/Library/Application Support/LingoLink"
+          mkdir -p "$profile"
+          printf '{"version":1,"theme":"%s"}\n' "$LINGOLINK_SMOKE_THEME" >"$profile/lingolink-appearance.json"
           "$app/Contents/MacOS/Signal" --remote-debugging-address=127.0.0.1 --remote-debugging-port=9329 >diagnostics/launch.log 2>&1 &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT
           export LINGOLINK_SMOKE_PID="$pid"
           node --input-type=module <<'JS'
-          import { writeFileSync } from 'node:fs';
+          import assert from 'node:assert/strict';
+          import { readFileSync, writeFileSync } from 'node:fs';
           import { setTimeout as delay } from 'node:timers/promises';
           const end = Date.now() + 60_000;
           let error;
@@ -79,7 +89,91 @@ jobs:
                   socket.send(JSON.stringify({id:2,method:'Page.captureScreenshot',params:{format:'png'}}));
                 });
                 writeFileSync('diagnostics/dashboard.png', Buffer.from(png,'base64'));
-                console.log('LingoLink main window rendered on Apple Silicon');
+                let sequence = 10;
+                function cdp(method, params = {}) {
+                  const id = ++sequence;
+                  return new Promise((resolve, reject) => {
+                    const timer = setTimeout(() => reject(new Error(method + ' timed out')), 4500);
+                    socket.onmessage = event => {
+                      const message = JSON.parse(event.data);
+                      if (message.id !== id) return;
+                      clearTimeout(timer);
+                      if (message.error) reject(new Error(message.error.message));
+                      else resolve(message.result);
+                    };
+                    socket.send(JSON.stringify({id, method, params}));
+                  });
+                }
+                async function evaluate(fn, ...args) {
+                  const response = await cdp('Runtime.evaluate', {
+                    expression: '(' + fn.toString() + ')(...'+JSON.stringify(args)+')',
+                    returnByValue: true, awaitPromise: true,
+                  });
+                  if (response.exceptionDetails) throw new Error(response.exceptionDetails.exception?.description || 'Renderer evaluation failed');
+                  return response.result.value;
+                }
+                async function until(fn, ...args) {
+                  for (let attempt = 0; attempt < 40; attempt++) {
+                    const value = await evaluate(fn, ...args);
+                    if (value) return value;
+                    await delay(200);
+                  }
+                  throw new Error('UI state not reached: ' + fn.toString());
+                }
+                async function click(selector) {
+                  await until(selector => {
+                    const button = document.querySelector(selector);
+                    if (!button || button.disabled || !button.getClientRects().length) return false;
+                    button.click(); return true;
+                  }, selector);
+                }
+                const theme = process.env.LINGOLINK_SMOKE_THEME;
+                await until(theme => document.documentElement.dataset.lingolinkTheme === theme, theme);
+                const names = await evaluate(() => [...document.querySelectorAll('.home-platform-list button strong')].map(node => node.textContent));
+                assert.deepEqual(names, ['Signal', 'WhatsApp', 'Telegram']);
+                for (const width of [960, 1200]) {
+                  await cdp('Emulation.setDeviceMetricsOverride', {width,height:790,deviceScaleFactor:1,mobile:false});
+                  await until(width => {
+                    const layout = document.querySelector('.home-platform-list');
+                    return innerWidth === width && layout?.getBoundingClientRect().right <= width + 1
+                      && document.documentElement.scrollWidth <= width + 1;
+                  }, width);
+                  const screen = await cdp('Page.captureScreenshot', {format:'png'});
+                  writeFileSync('diagnostics/dashboard-'+width+'.png', Buffer.from(screen.data,'base64'));
+                }
+                await cdp('Emulation.clearDeviceMetricsOverride');
+                await click('.home-network-settings');
+                await evaluate(() => {
+                  const dialog = document.querySelector('.ll-network-dialog');
+                  const fields = [['input[type=number]', '19329'],['input[placeholder*="IP 地址"]', '127.0.0.1']];
+                  for (const [selector, value] of fields) {
+                    const input = dialog.querySelector(selector);
+                    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,value);
+                    input.dispatchEvent(new Event('input',{bubbles:true}));
+                  }
+                });
+                await until(() => {
+                  const button = [...document.querySelectorAll('.ll-network-dialog button')].find(node => node.textContent.trim() === '保存并应用');
+                  if (!button || button.disabled) return false;
+                  button.click(); return true;
+                });
+                await until(() => document.querySelector('.ll-network-dialog')?.innerText.includes('设置已保存并应用'));
+                await click('[aria-label="关闭网络设置"]');
+                const toggle = '[aria-label="全局代理网络"]';
+                await click(toggle);
+                await until(selector => document.querySelector(selector)?.getAttribute('aria-checked') === 'true', toggle);
+                await click(toggle);
+                await until(selector => document.querySelector(selector)?.getAttribute('aria-checked') === 'false', toggle);
+                const file = process.env.HOME + '/Library/Application Support/LingoLink/lingolink-network.json';
+                const saved = JSON.parse(readFileSync(file,'utf8'));
+                assert.equal(saved.host,'127.0.0.1');
+                assert.equal(saved.port,19329);
+                assert.equal(saved.enabled,false);
+                assert.match(saved.credentials,/^[a-f0-9]+$/);
+                writeFileSync('diagnostics/acceptance.json', JSON.stringify({
+                  theme, platforms:names, rendererWidths:[960,1200], proxySaved:true, proxyToggled:true,
+                }, null, 2));
+                console.log('Apple Silicon dashboard, theme, renderer widths and proxy controls passed');
                 process.exit(0);
               } finally { socket.close(); }
             } catch (failure) { error = failure; }
@@ -91,6 +185,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: lingolink-macos-startup-diagnostics
+          name: lingolink-macos-qa-${{ matrix.theme }}
           path: diagnostics/
           retention-days: 7
