@@ -1,0 +1,79 @@
+name: Sign and notarize LingoLink for macOS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  notarize:
+    if: github.event.repository.private
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Check signing configuration
+        env:
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in CERTIFICATE CERTIFICATE_PASSWORD APPLE_ID APPLE_TEAM_ID APPLE_APP_PASSWORD; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Missing signing configuration: $name"
+              exit 1
+            fi
+          done
+      - name: Prepare the verified Apple Silicon build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          gh release download macos-test-input --pattern LingoLink-8.29.3-mac-arm64-candidate.zip
+          printf '%s  %s\n' 7f0245d14260bc42a94d7cc2eae4f778b47425b6cc6b4596701e9307b080f0fe LingoLink-8.29.3-mac-arm64-candidate.zip | shasum -a 256 -c -
+          gh api "repos/$GH_REPO/contents/qa/workspace-fixtures.zip?ref=0eaa3110724d1e393e8b986ea5a03140bf8e2a4a" --jq .content | base64 -D > fixtures.zip
+          gh api "repos/$GH_REPO/contents/qa/sign-and-package.sh?ref=$GITHUB_SHA" --jq .content | base64 -D > sign-and-package.sh
+          ditto -x -k fixtures.zip fixtures
+          ditto -x -k LingoLink-8.29.3-mac-arm64-candidate.zip candidate
+          python3 fixtures/apply-qa-fixes.py candidate/LingoLink.app
+          ditto -c -k --keepParent candidate/LingoLink.app fixed.zip
+      - name: Sign, submit to Apple, and verify the ticket
+        env:
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keychain="$RUNNER_TEMP/lingolink-signing.keychain-db"
+          certificate="$RUNNER_TEMP/lingolink-certificate.p12"
+          trap 'security delete-keychain "$keychain" >/dev/null 2>&1 || true; rm -f "$certificate"' EXIT
+          password="$(openssl rand -hex 24)"
+          printf '%s' "$CERTIFICATE" | base64 -D > "$certificate"
+          security create-keychain -p "$password" "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security import "$certificate" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+          LINGOLINK_SIGN_IDENTITY="$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p')"
+          [[ "$LINGOLINK_SIGN_IDENTITY" == *"($APPLE_TEAM_ID)" && "$LINGOLINK_SIGN_IDENTITY" != *$'\n'* ]]
+          export LINGOLINK_SIGN_IDENTITY LINGOLINK_NOTARY_PROFILE=lingolink-notary
+          export LINGOLINK_NOTARY_KEYCHAIN="$keychain"
+          xcrun notarytool store-credentials "$LINGOLINK_NOTARY_PROFILE" --keychain "$keychain" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD"
+          mkdir signed
+          bash sign-and-package.sh fixed.zip "$PWD/signed/LingoLink-8.29.3-mac-arm64.dmg"
+          (cd signed && shasum -a 256 *.dmg > SHA256SUMS.txt)
+      - name: Save notarized installer
+        uses: actions/upload-artifact@v6
+        with:
+          name: LingoLink-macOS-notarized
+          path: signed/
+          if-no-files-found: error
+          compression-level: 0
