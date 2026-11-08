@@ -140,6 +140,11 @@ jobs:
                     return innerWidth === width && layout?.getBoundingClientRect().right <= width + 1
                       && document.documentElement.scrollWidth <= width + 1;
                   }, width);
+                  assert(await evaluate(() => {
+                    const chart = document.querySelector('.home-trend').getBoundingClientRect();
+                    const footer = document.querySelector('.home-footer').getBoundingClientRect();
+                    return chart.bottom <= footer.top && footer.bottom <= innerHeight;
+                  }), 'Usage chart overlaps the footer in a short window');
                   const screen = await cdp('Page.captureScreenshot', {format:'png'});
                   writeFileSync('diagnostics/dashboard-'+width+'.png', Buffer.from(screen.data,'base64'));
                 }
