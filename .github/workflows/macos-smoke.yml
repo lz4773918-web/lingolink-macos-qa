@@ -29,17 +29,21 @@ jobs:
           set -euo pipefail
           mkdir -p diagnostics
           app="$RUNNER_TEMP/lingolink-app/LingoLink.app"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleName Signal' "$app/Contents/Info.plist"
           codesign --force --sign - --preserve-metadata=entitlements "$app"
           codesign --verify --deep --strict "$app"
           "$app/Contents/MacOS/Signal" --remote-debugging-address=127.0.0.1 --remote-debugging-port=9329 >diagnostics/launch.log 2>&1 &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT
+          export LINGOLINK_SMOKE_PID="$pid"
           node --input-type=module <<'JS'
           import { writeFileSync } from 'node:fs';
           import { setTimeout as delay } from 'node:timers/promises';
           const end = Date.now() + 60_000;
           let error;
           while (Date.now() < end) {
+            try { process.kill(Number(process.env.LINGOLINK_SMOKE_PID), 0); }
+            catch { throw new Error('LingoLink exited before rendering. See launch.log'); }
             try {
               const response = await fetch('http://127.0.0.1:9329/json/list', {signal: AbortSignal.timeout(1500)});
               const targets = await response.json();
