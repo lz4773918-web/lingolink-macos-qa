@@ -1,0 +1,54 @@
+name: LingoLink workspace fixtures
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  workspace:
+    if: github.event.repository.private
+    runs-on: macos-15
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Prepare tests against the packaged Mac code
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          gh api "repos/$GH_REPO/contents/qa/workspace-fixtures.zip?ref=$GITHUB_SHA" --jq .content | base64 -D >workspace-fixtures.zip
+          ditto -x -k workspace-fixtures.zip "$RUNNER_TEMP/fixtures"
+          gh release download macos-test-input --pattern 'LingoLink-8.29.3-mac-arm64-candidate.zip'
+          printf '%s  %s\n' 7f0245d14260bc42a94d7cc2eae4f778b47425b6cc6b4596701e9307b080f0fe LingoLink-8.29.3-mac-arm64-candidate.zip | shasum -a 256 -c -
+          cd "$RUNNER_TEMP/fixtures"
+          python3 extract.py "$GITHUB_WORKSPACE/LingoLink-8.29.3-mac-arm64-candidate.zip"
+      - name: Run conversation, translation and voice fixtures
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/fixtures"
+          mkdir -p report
+          for test in tests/*.cjs; do
+            case "$test" in *gpt-return-adapters*) continue;; esac
+            node "$test" | tee "report/$(basename "$test").log"
+          done
+      - name: Verify three composers in Chromium using the packaged adapters
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/fixtures"
+          npm install --no-save --no-package-lock playwright@1.62.1
+          export LINGOLINK_QA_CHROME='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+          if [[ ! -x "$LINGOLINK_QA_CHROME" ]]; then
+            unset LINGOLINK_QA_CHROME
+            npx playwright install chromium
+          fi
+          node tests/test-gpt-return-adapters.cjs | tee report/composers.log
+      - name: Preserve fixture results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: lingolink-workspace-fixtures
+          path: ${{ runner.temp }}/fixtures/report/
+          retention-days: 7
