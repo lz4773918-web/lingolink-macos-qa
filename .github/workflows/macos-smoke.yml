@@ -181,6 +181,77 @@ jobs:
           }
           throw error ?? new Error('LingoLink main window did not render');
           JS
+      - name: Verify saved proxy after a real restart
+        if: matrix.theme == 'dark'
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/lingolink-app/LingoLink.app"
+          "$app/Contents/MacOS/Signal" --remote-debugging-address=127.0.0.1 --remote-debugging-port=9330 >diagnostics/restart.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          node --input-type=module <<'JS'
+          import {writeFileSync} from 'node:fs';
+          import {setTimeout as delay} from 'node:timers/promises';
+          const deadline = Date.now() + 45_000;
+          let failure;
+          while (Date.now() < deadline) {
+            let socket;
+            try {
+              const list = await (await fetch('http://127.0.0.1:9330/json/list',{signal:AbortSignal.timeout(1500)})).json();
+              const page = list.find(target => target.type === 'page' && target.url.includes('/background.html'));
+              if (!page) throw new Error('No main renderer after restart');
+              socket = new WebSocket(page.webSocketDebuggerUrl);
+              const saved = await new Promise((resolve, reject) => {
+                const timer = setTimeout(() => reject(new Error('Renderer probe timed out')), 2500);
+                socket.onopen = () => socket.send(JSON.stringify({id:1,method:'Runtime.evaluate',params:{
+                  expression:'(() => { const dialog = document.querySelector(".ll-network-dialog"); if (dialog) return {host:dialog.querySelector("input[placeholder*=\\"IP 地址\\"]")?.value,port:dialog.querySelector("input[type=number]")?.value,enabled:dialog.querySelector("input[type=checkbox]")?.checked}; const notice = [...document.querySelectorAll("button")].find(b => b.textContent.trim() === "我已知晓" && b.getClientRects().length); if (notice) notice.click(); else document.querySelector(".home-network-settings")?.click(); return null; })()',
+                  returnByValue:true}}));
+                socket.onmessage = event => {
+                  const message = JSON.parse(event.data);
+                  if (message.id === 1) {clearTimeout(timer); resolve(message.result?.result?.value);}
+                };
+                socket.onerror = () => {clearTimeout(timer); reject(new Error('Renderer connection failed'));};
+              });
+              if (saved?.host !== '127.0.0.1' || saved?.port !== '19329' || saved?.enabled !== false) {
+                throw new Error('Saved proxy has not been restored in the settings UI');
+              }
+              writeFileSync('diagnostics/proxy-restart.json',JSON.stringify(saved,null,2));
+              console.log('Saved proxy was restored after restarting LingoLink');
+              process.exit(0);
+            } catch (error) { failure = error; }
+            finally {socket?.close();}
+            await delay(650);
+          }
+          throw failure;
+          JS
+      - name: Build and verify internal DMG
+        if: matrix.theme == 'dark'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p internal
+          dmg="$PWD/internal/LingoLink-8.29.3-mac-arm64-test.dmg"
+          app="$RUNNER_TEMP/lingolink-app/LingoLink.app"
+          staging="$(mktemp -d)"
+          mount="$(mktemp -d)"
+          ditto "$app" "$staging/LingoLink.app"
+          ln -s /Applications "$staging/Applications"
+          hdiutil create -volname 'LingoLink Test' -srcfolder "$staging" -format UDZO -fs HFS+ "$dmg"
+          hdiutil verify "$dmg"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
+          trap 'hdiutil detach "$mount" >/dev/null' EXIT
+          codesign --verify --deep --strict "$mount/LingoLink.app"
+          file "$mount/LingoLink.app/Contents/MacOS/Signal" | grep -q arm64
+          (cd internal && shasum -a 256 *.dmg > SHA256SUMS.txt)
+      - name: Save internal DMG
+        if: matrix.theme == 'dark'
+        uses: actions/upload-artifact@v6
+        with:
+          name: LingoLink-macos-arm64-internal
+          path: internal/
+          compression-level: 0
+          retention-days: 7
       - name: Save launch diagnostics
         if: always()
         uses: actions/upload-artifact@v6
