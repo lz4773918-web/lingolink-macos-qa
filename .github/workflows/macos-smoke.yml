@@ -54,7 +54,7 @@ jobs:
                 const result = await new Promise((resolve, reject) => {
                   const timer = setTimeout(() => reject(new Error('Renderer timed out')), 2500);
                   socket.onopen = () => socket.send(JSON.stringify({id:1, method:'Runtime.evaluate', params:{
-                    expression:'({visible:document.visibilityState === "visible",ready:!!document.querySelector("#app-container") && !document.querySelector(".app-loading-screen"),text:document.body.innerText.slice(0,5000)})',
+                    expression:'(() => { const acknowledge = [...document.querySelectorAll("button")].find(button => button.textContent.trim() === "我已知晓" && button.getClientRects().length); if (acknowledge) { acknowledge.click(); return null; } return {visible:document.visibilityState === "visible",ready:!!document.querySelector("#app-container") && !document.querySelector(".app-loading-screen"),text:document.body.innerText.slice(0,5000)}; })()',
                     returnByValue:true}}));
                   socket.onerror = () => {clearTimeout(timer); reject(new Error('Renderer connection failed'));};
                   socket.onmessage = event => {
